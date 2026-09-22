@@ -1015,7 +1015,7 @@ const HTML = `<!doctype html>
   .item .t .path { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
   .item .meta { color: var(--muted); font-size: 12px; margin-top: 4px; display: flex; gap: 10px; flex-wrap: wrap; }
   .item .sum { font-size: 12px; margin-top: 3px; color: var(--text); opacity: .82; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .item .sum.snip { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; opacity: 1; color: var(--muted); background: var(--bg); border-radius: 4px; padding: 5px 8px; margin-top: 7px; white-space: normal; line-height: 1.5; word-break: break-word; }
+  .item .sum.snip { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 12px; opacity: 1; color: var(--muted); margin-top: 5px; white-space: normal; line-height: 1.5; word-break: break-word; }
   .item .sum.snip .snip-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: 3em; overflow: hidden; }
   .item .sum.snip .snip-match, .item .sum.snip .snip-secondary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item .sum.snip .snip-secondary { margin-top: 2px; color: var(--text); }
