@@ -1,0 +1,20 @@
+# 已废弃：这是 Fedora 侧的 systemd 单元，已 stop + disable，仅作存档。
+# 注意 AGENT_MANAGER_HOST=0.0.0.0 会对外监听，禁止在本机 launchctl 环境使用。
+[Unit]
+Description=Agent conversation manager
+After=network.target
+
+[Service]
+Type=simple
+User=yinyu
+Group=yinyu
+WorkingDirectory=/workspace/agent-manager
+Environment=HOME=/home/yinyu
+Environment=PATH=/home/yinyu/.local/bin:/usr/local/bin:/usr/bin
+Environment=AGENT_MANAGER_HOST=0.0.0.0
+ExecStart=/usr/bin/node /workspace/agent-manager/server.js
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+{
+  "name": "agent-manager",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本机 Coding Agent（Qoder/Codex/Claude/Pi）会话管理器",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
