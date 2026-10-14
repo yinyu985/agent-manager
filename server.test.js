@@ -54,15 +54,16 @@ function frontend(app) {
     return elements.get(id);
   };
   const anyEl = { classList: stubClassList(), addEventListener() {}, querySelector: () => anyEl };
+  const window = { handlers: {}, location: { href: 'http://localhost:9876/' }, addEventListener(name, handler) { this.handlers[name] = handler; } };
   const context = vm.createContext({
     document: { getElementById: el, addEventListener() {}, querySelector: () => anyEl, querySelectorAll: () => [], createElement: () => el('__created'), body: el('__body'), hidden: false },
-    setTimeout() {}, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, navigator: {}, console,
+    setTimeout() {}, clearTimeout() {}, setInterval: () => 0, clearInterval() {}, navigator: {}, console, window, URL,
   });
   const script = app.HTML.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/loadState\(\);\s*$/, '');
   vm.runInContext(script, context);
   context.renderAll = () => {};
   context.toast = () => {};
-  return { context, el };
+  return { context, el, window };
 }
 
 test('JSONL scanners tolerate reordered keys, whitespace, null and incomplete tail', t => {
@@ -273,6 +274,8 @@ test('session search matches content, filters by agent and returns hits', async 
   assert.deepEqual(plain(again.response.snippets), plain(hit.response.snippets));
   const onlyCodex = await request('q=unique-needle&agent=codex');
   assert.deepEqual(plain(onlyCodex.response.paths), [path.join(home, '.codex/sessions/rollout-b.jsonl')]);
+  assert.deepEqual(plain((await request('q=UNIQUE-NEEDLE&agent=codex')).response.paths), [path.join(home, '.codex/sessions/rollout-b.jsonl')]);
+  assert.deepEqual(plain((await request('q=unique.*needle')).response.paths), []); // rg 必须按字面搜索
   const metadataHit = await request('q=workspace%2Fb');
   const metadataPath = path.join(home, '.codex/sessions/rollout-b.jsonl');
   assert.deepEqual(plain(metadataHit.response.paths), [metadataPath]);
@@ -285,6 +288,19 @@ test('session search matches content, filters by agent and returns hits', async 
   assert.match(noOpening.response.snippets[noOpeningPath].text, /workspace\/c/);
   const none = await request('q=no-such-thing');
   assert.deepEqual(none.response.paths, []);
+});
+
+test('session search falls back when rg is unavailable', async t => {
+  const { app, write } = setup(t, {}, { AGENT_MANAGER_RG: '/nonexistent/agent-manager-rg' });
+  const file = write('.claude/projects/p/a.jsonl', jsonl({ type: 'user', message: { role: 'user', content: 'fallback-needle' } }));
+  app.rescan();
+  const req = new EventEmitter();
+  Object.assign(req, { method: 'GET', url: '/api/sessions/search?q=fallback-needle', headers: { host: '127.0.0.1:9876' } });
+  let response;
+  const pending = app.server.handler(req, { writeHead() {}, end(value) { response = JSON.parse(value); } });
+  req.emit('end'); await pending;
+  assert.deepEqual(plain(response.paths), [file]);
+  assert.match(response.snippets[file].text, /fallback-needle/);
 });
 
 test('metadata search preview shows the matching field and the conversation opening', t => {
@@ -309,6 +325,294 @@ test('preview conversion keeps tool calls/results and excludes developer instruc
   assert.equal(data.entries[1].message.content[0].id, 'tool-1');
   assert.equal(data.entries[2].message.toolCallId, 'tool-1');
   assert.ok(!JSON.stringify(data.entries).includes('hidden instructions'));
+});
+
+test('inline preview can load every entry without embedding the raw JSONL', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-manager-pi-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const writeAsset = (rel, value) => {
+    const file = path.join(root, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, value);
+  };
+  writeAsset('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script id="session-data">{{SESSION_DATA}}</script><script>{{JS}}</script>{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
+  writeAsset('dist/core/export-html/template.css', 'body{}');
+  writeAsset('dist/core/export-html/template.js', '');
+  writeAsset('dist/core/export-html/vendor/marked.min.js', '');
+  writeAsset('dist/core/export-html/vendor/highlight.min.js', '');
+  writeAsset('dist/modes/interactive/theme/dark.json', JSON.stringify({ colors: {}, vars: {}, export: {} }));
+  const { app, write } = setup(t, {}, { PI_PACKAGE_DIR: root });
+  const file = write('.codex/sessions/rollout-full.jsonl', jsonl(
+    { type: 'session_meta', payload: { id: 'full', cwd: '/project' } },
+    ...Array.from({ length: 401 }, (_, i) => ({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: i === 0 ? 'job-42 prod\njob-42 staging' : i === 400 ? 'deploy job-42 dev' : 'message ' + i }] } })),
+  ));
+  app.rescan();
+  const request = url => new Promise(resolve => {
+    const req = { method: 'GET', url, headers: { host: 'localhost:9876' } };
+    const res = { writeHead(status, headers) { this.status = status; this.headers = headers; }, end(body) { resolve({ status: this.status, headers: this.headers, body }); } };
+    app.server.handler(req, res);
+  });
+  const base = '/api/session/export?inline=1&q=job-42&path=' + encodeURIComponent(file);
+  const compact = await request(base);
+  const full = await request(base + '&full=1');
+  const payload = html => JSON.parse(Buffer.from(html.match(/<script id="session-data">([^<]+)<\/script>/)[1], 'base64').toString());
+  assert.equal(compact.status, 200);
+  assert.equal(full.status, 200);
+  assert.match(compact.headers['Content-Disposition'], /^inline/);
+  assert.equal(payload(compact.body).entries.length, 400);
+  assert.equal(payload(full.body).entries.length, 401);
+  assert.equal(payload(full.body).sourceJsonl, undefined);
+  assert.match(compact.body, /加载全部/);
+  assert.doesNotMatch(full.body, /data-truncation-note/);
+  assert.match(full.body, /initialQuery = "job-42"/);
+
+  const bannerScript = [...compact.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].at(-1)[1];
+  const element = () => ({ children: [], append(...nodes) { this.children.push(...nodes); }, appendChild(node) { this.children.push(node); }, contains(node) { return this.children.includes(node); }, setAttribute() {}, addEventListener(name, handler) { this[name] = handler; } });
+  const header = element();
+  let onload;
+  let onMutation;
+  let message;
+  const window = { parent: { postMessage(data, target) { message = { data, target }; } }, addEventListener(_name, handler) { onload = handler; } };
+  const document = { createElement: element, getElementById(id) { return id === 'header-container' ? header : null; } };
+  vm.runInNewContext(bannerScript, { window, document, URL, MutationObserver: class { constructor(handler) { onMutation = handler; } observe() {} } });
+  onload();
+  const note = header.children[0];
+  assert.equal(note.children[1].textContent, '加载全部');
+  header.children = [];
+  onMutation();
+  assert.equal(header.children[0], note, '切换树条目后仍保留加载入口');
+  note.children[1].click();
+  assert.equal(message.data.type, 'agent-manager-load-all');
+  assert.equal(message.target, '*');
+
+  const { context: ui, el, window: outerWindow } = frontend(app);
+  ui.cur.selSession = { filePath: file };
+  const frame = el('previewFrame');
+  frame.src = 'http://localhost:9876' + base;
+  frame.contentWindow = {};
+  outerWindow.handlers.message({ data: message.data, source: {} });
+  assert.equal(new URL(frame.src).searchParams.get('full'), null, '忽略其他窗口的消息');
+  outerWindow.handlers.message({ data: message.data, source: frame.contentWindow });
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('full'), '1');
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('q'), 'job-42');
+  frame.src = 'http://localhost:9876' + base;
+  outerWindow.handlers.message({ data: { type: 'agent-manager-load-all', view: 'matches', q: 'job-42' }, source: frame.contentWindow });
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('view'), 'matches');
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('q'), 'job-42');
+  outerWindow.handlers.message({ data: { type: 'agent-manager-open-match', id: 'message-400', q: 'job-42' }, source: frame.contentWindow });
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('full'), '1');
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('targetId'), 'message-400');
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('leafId'), 'message-400');
+  outerWindow.handlers.message({ data: { type: 'agent-manager-match-query', q: 'staging' }, source: frame.contentWindow });
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('full'), null);
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('q'), 'staging');
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('view'), 'matches');
+  assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('targetId'), null);
+
+  const mainScript = [...full.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]).find(x => x.includes("var filters = document.querySelector('.sidebar-filters')"));
+  const matchStart = mainScript.indexOf("(function () {\n  var input = document.getElementById('tree-search');\n  var filters");
+  const matchEndMarker = '\n})();';
+  const matchScript = mainScript.slice(matchStart, mainScript.indexOf(matchEndMarker, matchStart) + matchEndMarker.length);
+  new vm.Script(matchScript);
+  class FakeElement {
+    constructor(tag) {
+      this.tag = tag; this.children = []; this.handlers = {}; this.className = ''; this.hidden = false; this._text = ''; this.dataset = {};
+      this.classList = {
+        add: value => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), value])].join(' '); },
+        remove: value => { this.className = this.className.split(/\s+/).filter(x => x && x !== value).join(' '); },
+      };
+    }
+    get textContent() { return this._text + this.children.map(x => x.textContent).join(''); }
+    set textContent(value) { this._text = String(value); this.children = []; }
+    appendChild(node) { if (node.tag === 'fragment') { [...node.children].forEach(x => this.appendChild(x)); } else this.children.push(node); return node; }
+    append(...nodes) { nodes.forEach(x => this.appendChild(x)); }
+    replaceChildren(...nodes) { this._text = ''; this.children = []; this.append(...nodes); }
+    insertBefore(node, before) { const at = this.children.indexOf(before); this.children.splice(at < 0 ? this.children.length : at, 0, node); }
+    after(node) { this.afterNode = node; }
+    addEventListener(name, handler) { this.handlers[name] = handler; }
+    click() { if (this.handlers.click) this.handlers.click({ target: this }); }
+    closest(selector) { return selector === '.filter-btn' && this.className.split(/\s+/).includes('filter-btn') ? this : null; }
+    querySelector(selector) { return selector === '.sidebar-close' ? this.children.find(x => x.className === 'sidebar-close') : null; }
+    querySelectorAll(selector) { return selector === '.filter-btn' ? this.children.filter(x => x.className.split(/\s+/).includes('filter-btn')) : []; }
+  }
+  const searchInput = new FakeElement('input'); searchInput.value = 'job-42';
+  const filters = new FakeElement('div');
+  const allButton = new FakeElement('button'); allButton.className = 'filter-btn active';
+  const closeButton = new FakeElement('button'); closeButton.className = 'sidebar-close';
+  filters.append(allButton, closeButton);
+  const tree = new FakeElement('div');
+  const treeStatus = new FakeElement('div');
+  const sessionData = new FakeElement('script');
+  const previewDocument = {
+    getElementById(id) { return { 'tree-search': searchInput, 'tree-container': tree, 'tree-status': treeStatus, 'session-data': sessionData }[id] || null; },
+    querySelector(selector) { return selector === '.sidebar-filters' ? filters : null; },
+    createElement(tag) { return new FakeElement(tag); },
+    createTextNode(value) { const node = new FakeElement('text'); node.textContent = value; return node; },
+    createDocumentFragment() { return new FakeElement('fragment'); },
+  };
+  vm.runInNewContext(matchScript, {
+    document: previewDocument, window: { location: { search: '?view=matches' }, parent: { postMessage() {} } },
+    URLSearchParams, atob, TextDecoder, Uint8Array, setTimeout: callback => { callback(); return 1; }, clearTimeout() {},
+  });
+  const matchList = tree.afterNode;
+  const rows = () => matchList.children.filter(x => x.className === 'agent-match-row');
+  assert.equal(filters.children.at(-2).textContent, 'Match');
+  assert.equal(matchList.children[0].textContent, '3 matching lines');
+  assert.deepEqual(rows().map(x => x.children[1].textContent), ['job-42 prod', 'job-42 staging', 'deploy job-42 dev']);
+  assert.deepEqual(rows().map(x => x.children[0].textContent), ['#1:1 · user', '#1:2 · user', '#401:1 · user']);
+  searchInput.value = 'staging';
+  searchInput.handlers.input();
+  assert.equal(matchList.textContent, 'Loading matching lines…');
+  filters.handlers.click({ target: allButton });
+  assert.equal(matchList.hidden, true);
+  assert.equal(tree.hidden, false);
+
+  const compactMainScript = [...compact.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]).find(x => x.includes("var filters = document.querySelector('.sidebar-filters')"));
+  const compactStart = compactMainScript.indexOf("(function () {\n  var input = document.getElementById('tree-search');\n  var filters");
+  const compactMatchScript = compactMainScript.slice(compactStart, compactMainScript.indexOf(matchEndMarker, compactStart) + matchEndMarker.length);
+  const compactInput = new FakeElement('input'); compactInput.value = 'job-42';
+  const compactFilters = new FakeElement('div');
+  const compactClose = new FakeElement('button'); compactClose.className = 'sidebar-close';
+  compactFilters.append(compactClose);
+  const compactTree = new FakeElement('div');
+  const compactStatus = new FakeElement('div');
+  const requests = [];
+  vm.runInNewContext(compactMatchScript, {
+    document: {
+      getElementById(id) { return { 'tree-search': compactInput, 'tree-container': compactTree, 'tree-status': compactStatus, 'session-data': sessionData }[id] || null; },
+      querySelector(selector) { return selector === '.sidebar-filters' ? compactFilters : null; },
+      createElement(tag) { return new FakeElement(tag); },
+      createTextNode(value) { const node = new FakeElement('text'); node.textContent = value; return node; },
+      createDocumentFragment() { return new FakeElement('fragment'); },
+    },
+    window: { location: { search: '' }, parent: { postMessage(data) { requests.push(data); } } },
+    URLSearchParams, setTimeout: callback => { callback(); return 1; }, clearTimeout() {},
+  });
+  compactFilters.children[0].click();
+  const compactRows = compactTree.afterNode.children.filter(x => x.className === 'agent-match-row');
+  assert.equal(compactRows.length, 3, 'all hits appear while the preview still has only 400 entries');
+  assert.equal(requests.length, 0, 'opening Match does not load the full preview');
+  compactRows[2].click();
+  assert.equal(requests[0].type, 'agent-manager-open-match');
+  assert.equal(requests[0].id, 'message-400');
+  compactInput.value = 'staging';
+  compactInput.handlers.input();
+  assert.equal(requests[1].type, 'agent-manager-match-query');
+  assert.equal(requests[1].q, 'staging');
+  const staging = await request(base.replace('q=job-42', 'q=staging'));
+  assert.match(staging.body, /var hits = \[\{"id":"message-0","number":1,"line":2,"role":"user","text":"job-42 staging"\}\];/);
+});
+
+test('preview highlights search terms in message content and after navigation', t => {
+  const { home } = setup(t);
+  const root = path.join(home, 'fake-pi');
+  const writeAsset = (rel, value) => {
+    const file = path.join(root, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, value);
+  };
+  writeAsset('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script>{{JS}}</script>{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
+  writeAsset('dist/core/export-html/template.css', 'body{}');
+  writeAsset('dist/core/export-html/template.js', '');
+  writeAsset('dist/core/export-html/vendor/marked.min.js', '');
+  writeAsset('dist/core/export-html/vendor/highlight.min.js', '');
+  writeAsset('dist/modes/interactive/theme/dark.json', JSON.stringify({ colors: {}, vars: {}, export: {} }));
+  const { app } = setup(t, {}, { PI_PACKAGE_DIR: root });
+  const html = app.renderSessionPreview(
+    { agent: 'codex', filePath: '/missing.jsonl', sessionId: 'id', projectPath: '/p', mtime: 1 },
+    jsonl({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Needle' }] } }),
+    true, 'Needle',
+  );
+  assert.match(html, /mark\.agent-manager-search-hit/);
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+  class Node {
+    constructor(type, value = '') { this.nodeType = type; this.nodeValue = type === 3 ? value : null; this.children = []; this.parentNode = null; this.className = ''; this.tagName = ''; }
+    get textContent() { return this.nodeType === 3 ? this.nodeValue : this.children.map(x => x.textContent).join(''); }
+    set textContent(value) { if (this.nodeType === 3) this.nodeValue = value; else { this.children = []; this.appendChild(new Node(3, value)); } }
+    get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; }
+    get classList() {
+      const self = this;
+      return {
+        contains: name => self.className.split(/\s+/).includes(name),
+        add: name => { self.className = (self.className + ' ' + name).trim(); },
+      };
+    }
+    closest() { return null; }
+    appendChild(child) {
+      if (child.nodeType === 11) { [...child.children].forEach(x => this.appendChild(x)); return child; }
+      child.parentNode = this; this.children.push(child); return child;
+    }
+    insertBefore(child, reference) {
+      child.parentNode = this;
+      const index = reference ? this.children.indexOf(reference) : -1;
+      this.children.splice(index === -1 ? this.children.length : index, 0, child);
+      return child;
+    }
+    replaceWith(replacement) {
+      const siblings = this.parentNode.children;
+      const index = siblings.indexOf(this);
+      const children = replacement.nodeType === 11 ? [...replacement.children] : [replacement];
+      children.forEach(x => { x.parentNode = this.parentNode; });
+      siblings.splice(index, 1, ...children);
+    }
+    normalize() {
+      for (let i = 1; i < this.children.length; i++) {
+        if (this.children[i - 1].nodeType === 3 && this.children[i].nodeType === 3) {
+          this.children[i - 1].nodeValue += this.children[i].nodeValue;
+          this.children.splice(i--, 1);
+        }
+      }
+    }
+    querySelectorAll(selector) {
+      const found = [];
+      const matches = node => {
+        if (node.nodeType !== 1) return false;
+        if (!selector) return node.className === 'agent-manager-search-hit';
+        const [tag, ...classes] = selector.split('.');
+        if (tag && tag !== '*' && node.tagName !== tag.toUpperCase()) return false;
+        return classes.every(name => node.className.split(/\s+/).includes(name));
+      };
+      const visit = node => { if (matches(node)) found.push(node); node.children.forEach(visit); };
+      visit(this);
+      return found;
+    }
+  }
+  const messages = new Node(1);
+  const paragraph = new Node(1);
+  paragraph.appendChild(new Node(3, 'Needle here and another needle.'));
+  messages.appendChild(paragraph);
+  const input = { value: '', handlers: [], addEventListener(_name, handler) { this.handlers.push(handler); }, dispatchEvent(event) { this.handlers.forEach(handler => handler(event)); } };
+  const observers = [];
+  const document = {
+    getElementById(id) { return id === 'tree-search' ? input : id === 'messages' ? messages : null; },
+    querySelector() { return { click() {} }; },
+    createTextNode(value) { return new Node(3, value); },
+    createElement(tag) { const node = new Node(1); node.tagName = String(tag).toUpperCase(); return node; },
+    createDocumentFragment() { return new Node(11); },
+    createTreeWalker(root) {
+      const nodes = [];
+      const visit = node => { if (node.nodeType === 3) nodes.push(node); node.children.forEach(visit); };
+      visit(root);
+      let i = 0;
+      return { nextNode() { return nodes[i++] || null; } };
+    },
+  };
+  vm.runInNewContext(script, {
+    document, window: {}, NodeFilter: { SHOW_TEXT: 4 }, Event: class {},
+    MutationObserver: class { constructor(callback) { this.callback = callback; observers.push(this); } observe() {} disconnect() {} },
+    requestAnimationFrame(callback) { callback(); }, setTimeout(callback) { callback(); },
+  });
+  assert.deepEqual(messages.querySelectorAll().map(x => x.textContent), ['Needle', 'needle']);
+  input.value = 'another';
+  input.dispatchEvent({ type: 'input' });
+  assert.deepEqual(messages.querySelectorAll().map(x => x.textContent), ['another']);
+  messages.children = [];
+  const next = new Node(1);
+  next.appendChild(new Node(3, 'Another branch'));
+  messages.appendChild(next);
+  observers.forEach(entry => entry.callback());
+  assert.deepEqual(messages.querySelectorAll().map(x => x.textContent), ['Another']);
 });
 
 test('frontend deletes directly without a confirmation dialog, only submits visible records and retains failures', async t => {
@@ -459,6 +763,59 @@ test('preview assets reload when the Pi template on disk changes', t => {
   assert.notEqual(second.fingerprint, first.fingerprint);
   assert.notEqual(second, first);
   assert.match(second.template, /UPGRADED/);
+});
+
+test('preview resolves Pi okhsl theme colors to hex so dark mode stays dark', t => {
+  const { home } = setup(t);
+  // 造一个假 Pi 安装目录，绝不碰真实的 Pi 安装。颜色取真实 dark.json 的值。
+  const root = path.join(home, 'okhsl-pi');
+  const write = (rel, value) => { const file = path.join(root, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, value); };
+  write('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script>{{JS}}</script>{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
+  write('dist/core/export-html/template.css', ':root{ {{THEME_VARS}} --body-bg: {{BODY_BG}}; --container-bg: {{CONTAINER_BG}}; --info-bg: {{INFO_BG}}; }');
+  write('dist/core/export-html/template.js', 'var a=1;');
+  write('dist/core/export-html/vendor/marked.min.js', '/*m*/');
+  write('dist/core/export-html/vendor/highlight.min.js', '/*h*/');
+  write('dist/modes/interactive/theme/dark.json', JSON.stringify({
+    vars: { text: 'okhsl(234 3% 89%)', muted: 'okhsl(229 6% 67%)', blueBg: 'okhsl(233 41% 24%)' },
+    colors: { text: 'text', muted: 'muted', accent: 'okhsl(295 50% 67%)', error: 'okhsl(20 72% 67%)', userMessageBg: 'blueBg', borderMuted: '#123456' },
+    export: { pageBg: 'okhsl(262 14% 16%)', cardBg: 'okhsl(264 13% 19%)', infoBg: 'okhsl(53 51% 24%)' },
+  }));
+  const css = setup(t, {}, { PI_PACKAGE_DIR: root }).load().loadPreviewAssets().css;
+  // 期望值与 Pi 自己的 getResolvedThemeColors/getThemeExportColors 一致
+  assert.match(css, /--text:#dee0e1;/);
+  assert.match(css, /--muted:#9da5a9;/);
+  assert.match(css, /--accent:#a798d7;/);
+  assert.match(css, /--error:#ea7f81;/);
+  assert.match(css, /--userMessageBg:#213b49;/);
+  assert.match(css, /--borderMuted:#123456;/);
+  assert.match(css, /--body-bg: #21252c;/);
+  assert.match(css, /--container-bg: #282c34;/);
+  assert.match(css, /--info-bg: #4e2f1b;/);
+  // 浏览器不认 okhsl()，漏一个就会让那段配色回退成白底浅字
+  assert.doesNotMatch(css, /okhsl\(/);
+});
+
+test('inline preview clips page overflow and scrolls wide tables on their own', t => {
+  const { home } = setup(t);
+  const root = path.join(home, 'layout-pi');
+  const write = (rel, value) => { const file = path.join(root, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, value); };
+  write('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script>{{JS}}</script>{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
+  write('dist/core/export-html/template.css', 'body{}');
+  write('dist/core/export-html/template.js', 'var a=1;');
+  write('dist/core/export-html/vendor/marked.min.js', '/*m*/');
+  write('dist/core/export-html/vendor/highlight.min.js', '/*h*/');
+  write('dist/modes/interactive/theme/dark.json', JSON.stringify({ colors: {}, vars: {}, export: {} }));
+  const app = setup(t, {}, { PI_PACKAGE_DIR: root }).load();
+  const html = app.renderSessionPreview(
+    { agent: 'codex', filePath: '/missing.jsonl', sessionId: 'id', projectPath: '/p', mtime: 1 },
+    jsonl({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] } }),
+    true,
+  );
+  // 整页横向滚动条没有意义：内容溢出直接裁掉，宽表格由自己的容器滚
+  assert.match(html, /#content \{[^}]*overflow-x: hidden/);
+  assert.match(html, /\.agent-manager-table \{[^}]*overflow-x: auto/);
+  assert.match(html, /\.thinking-text \{ overflow-wrap: anywhere; \}/);
+  assert.match(html, /box\.className = 'agent-manager-table'/);
 });
 
 test('preview assets are found through PI_PACKAGE_DIR', t => {

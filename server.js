@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
+const { execFile } = require("child_process");
 
 const PORT = 9876;
 const BIND_HOST = process.env.AGENT_MANAGER_HOST || "127.0.0.1";
@@ -460,6 +461,30 @@ function scanPiSessions(agentId, dir) {
 // 全文搜索结果缓存：key = q + agent
 const searchCache = new Map();
 
+// rg 批量筛出可能命中的文件；只对候选文件读取正文并生成预览。
+// 找不到 rg 或搜索失败时回退到原来的逐文件检索。
+async function searchCandidateFiles(files, q) {
+  const candidates = new Set();
+  for (let i = 0; i < files.length;) {
+    const batch = [];
+    let bytes = 0;
+    while (i < files.length && batch.length < 100 && bytes + Buffer.byteLength(files[i]) < 64 * 1024) {
+      bytes += Buffer.byteLength(files[i]);
+      batch.push(files[i++]);
+    }
+    if (!batch.length) batch.push(files[i++]);
+    const args = ["-l", "-0", "-F", "-i", "-a", "--no-messages", "-e", q, "--", ...batch];
+    const result = await new Promise((resolve) => {
+      execFile(process.env.AGENT_MANAGER_RG || "rg", args, { maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+        resolve({ error, stdout });
+      });
+    });
+    if (result.error && result.error.code !== 1) return null;
+    for (const file of result.stdout.split("\0")) if (file) candidates.add(file);
+  }
+  return candidates;
+}
+
 // 把关键词放在结果片段的前半段；左侧栏较窄，过长的前文会把高亮挤出两行预览。
 function matchContext(value, q) {
   const flat = String(value || "").replace(/\\[nrt]/g, " ").replace(/\s+/g, " ").trim();
@@ -562,6 +587,113 @@ function rescan() {
   return state;
 }
 
+// Pi 的主题色现在写成 okhsl(...)，浏览器没有这个颜色函数，直接塞进 CSS 变量会让
+// 背景/文字回退成默认的白底浅字。这里按 Pi 自己的算法（pi-tui oklab.js，Björn Ottosson
+// 的 OKHSL 参考实现）换算成 hex，保证内嵌预览与 Pi 导出的配色一致。
+const OKHSL_K1 = 0.206;
+const OKHSL_K2 = 0.03;
+const OKHSL_K3 = (1 + OKHSL_K1) / (1 + OKHSL_K2);
+const OKLAB_LAB_TO_LMS = [[1, 0.3963377773761749, 0.2158037573099136], [1, -0.1055613458156586, -0.0638541728258133], [1, -0.0894841775298119, -1.2914855480194092]];
+const OKLAB_LMS_TO_LINEAR_SRGB = [[4.0767416360759583, -3.3077115392580629, 0.2309699031821043], [-1.2684379732850315, 2.6097573492876882, -0.341319376002657], [-0.0041960761386756, -0.7034186179359362, 1.7076146940746117]];
+const OKLAB_SATURATION_FIT = [
+  { edge: [-1.8817031, -0.80936501], fit: [1.19086277, 1.76576728, 0.59662641, 0.75515197, 0.56771245] },
+  { edge: [1.8144408, -1.19445267], fit: [0.73956515, -0.45954404, 0.08285427, 0.12541073, -0.14503204] },
+  { edge: [0.13110758, 1.81333971], fit: [1.35733652, -0.00915799, -1.1513021, -0.50559606, 0.00692167] },
+];
+function dot3(row, values) { return row[0] * values[0] + row[1] * values[1] + row[2] * values[2]; }
+function oklabToLinearSrgb(L, a, b) {
+  const cubed = OKLAB_LAB_TO_LMS.map((row) => (row[0] * L + row[1] * a + row[2] * b) ** 3);
+  return OKLAB_LMS_TO_LINEAR_SRGB.map((row) => dot3(row, cubed));
+}
+function oklabLmsSlopes(a, b) { return OKLAB_LAB_TO_LMS.map((row) => row[1] * a + row[2] * b); }
+function okhslMaxSaturation(a, b) {
+  const index = OKLAB_SATURATION_FIT.findIndex((entry, i) => i === 2 || entry.edge[0] * a + entry.edge[1] * b > 1);
+  const [k0, k1, k2, k3, k4] = OKLAB_SATURATION_FIT[index].fit;
+  const weights = OKLAB_LMS_TO_LINEAR_SRGB[index];
+  const saturation = k0 + k1 * a + k2 * b + k3 * a * a + k4 * a * b;
+  const slopes = oklabLmsSlopes(a, b);
+  const base = slopes.map((k) => 1 + saturation * k);
+  const f = dot3(weights, base.map((value) => value ** 3));
+  const f1 = dot3(weights, base.map((value, i) => 3 * slopes[i] * value ** 2));
+  const f2 = dot3(weights, base.map((value, i) => 6 * slopes[i] ** 2 * value));
+  return saturation - (f * f1) / (f1 * f1 - 0.5 * f * f2);
+}
+function okhslCusp(a, b) {
+  const saturation = okhslMaxSaturation(a, b);
+  const lightness = Math.cbrt(1 / Math.max(...oklabToLinearSrgb(1, saturation * a, saturation * b)));
+  return [lightness, lightness * saturation];
+}
+function okhslMaxChroma(a, b, lightness, [cuspL, cuspC]) {
+  if (lightness <= cuspL) return (cuspC * lightness) / cuspL;
+  const t = (cuspC * (lightness - 1)) / (cuspL - 1);
+  const slopes = oklabLmsSlopes(a, b);
+  const lms = slopes.map((k) => lightness + t * k);
+  const cubes = lms.map((value) => value ** 3);
+  const first = lms.map((value, i) => 3 * slopes[i] * value ** 2);
+  const second = lms.map((value, i) => 6 * slopes[i] ** 2 * value);
+  const steps = OKLAB_LMS_TO_LINEAR_SRGB.map((row) => {
+    const f = dot3(row, cubes) - 1;
+    const f1 = dot3(row, first);
+    const f2 = dot3(row, second);
+    const u = f1 / (f1 * f1 - 0.5 * f * f2);
+    return u >= 0 ? -f * u : Number.MAX_VALUE;
+  });
+  return t + Math.min(...steps);
+}
+function okhslChromaStops(L, a, b) {
+  const peak = okhslCusp(a, b);
+  const cMax = okhslMaxChroma(a, b, L, peak);
+  const k = cMax / Math.min(L * (peak[1] / peak[0]), (1 - L) * (peak[1] / (1 - peak[0])));
+  const midS = 0.11516993 + 1 / (7.4477897 + 4.1590124 * b + a * (-2.19557347 + 1.75198401 * b + a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))));
+  const midT = 0.11239642 + 1 / (1.6132032 - 0.68124379 * b + a * (0.40370612 + 0.90148123 * b + a * (-0.27087943 + 0.6122399 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))));
+  const cMid = 0.9 * k * Math.sqrt(Math.sqrt(1 / (1 / (L * midS) ** 4 + 1 / ((1 - L) * midT) ** 4)));
+  const c0 = Math.sqrt(1 / (1 / (L * 0.4) ** 2 + 1 / ((1 - L) * 0.8) ** 2));
+  return [c0, cMid, cMax];
+}
+function okhslToHex(hue, saturation, lightness) {
+  const L = (lightness * lightness + OKHSL_K1 * lightness) / (OKHSL_K3 * (lightness + OKHSL_K2));
+  let lab = [L, 0, 0];
+  if (L > 0 && L < 1 && saturation > 0) {
+    const angle = (2 * Math.PI * (((hue % 360) + 360) % 360)) / 360;
+    const a = Math.cos(angle);
+    const b = Math.sin(angle);
+    const [c0, cMid, cMax] = okhslChromaStops(L, a, b);
+    let chroma;
+    if (saturation < 0.8) {
+      const t = 1.25 * saturation;
+      const k1 = 0.8 * c0;
+      chroma = (t * k1) / (1 - (1 - k1 / cMid) * t);
+    } else {
+      const t = 5 * (saturation - 0.8);
+      const k1 = (0.2 * cMid ** 2 * 1.25 ** 2) / c0;
+      chroma = cMid + (t * k1) / (1 - (1 - k1 / (cMax - cMid)) * t);
+    }
+    lab = [L, chroma * a, chroma * b];
+  }
+  const channel = (value) => {
+    const encoded = value > 0.0031308 ? 1.055 * value ** (1 / 2.4) - 0.055 : 12.92 * value;
+    return Math.round(Math.min(1, Math.max(0, encoded)) * 255).toString(16).padStart(2, "0");
+  };
+  return "#" + oklabToLinearSrgb(...lab).map(channel).join("");
+}
+// 已是浏览器认识的写法（hex / rgb() / oklch() …）就直接透传，okhsl() 走上面的换算。
+const CSS_COLOR_RE = /^(#[0-9a-f]{3,8}|rgba?\(|hsla?\(|oklch\(|oklab\(|lab\(|lch\(|color\()/i;
+const OKHSL_RE = /^okhsl\(\s*([+-]?[\d.]+)(?:deg)?[\s,]+([\d.]+)%[\s,]+([\d.]+)%\s*\)$/i;
+function resolveThemeColor(value, vars) {
+  let current = value;
+  // 主题文件里颜色可以一路引用 vars 里的名字，逐层展开
+  for (let depth = 0; depth < 8 && typeof current === "string"; depth++) {
+    const name = current.trim();
+    if (!name || !Object.hasOwn(vars, name)) break;
+    current = vars[name];
+  }
+  if (typeof current !== "string") return null;
+  const color = current.trim();
+  const match = OKHSL_RE.exec(color);
+  if (match) return okhslToHex(Number(match[1]), Number(match[2]) / 100, Number(match[3]) / 100);
+  return CSS_COLOR_RE.test(color) ? color : null;
+}
+
 // 复用本机 Pi 的独立 HTML 阅读器；仅读取静态模板，不加载扩展或执行 CLI。
 let previewAssets = null;
 // 预览 HTML 缓存：key = filePath:mtime:mode，会话文件追加写入后 mtime 变化自动失效
@@ -597,15 +729,16 @@ function loadPreviewAssets() {
     const dir = path.join(root, "dist/core/export-html");
     if (!fs.existsSync(path.join(dir, "template.html"))) continue;
     const theme = JSON.parse(fs.readFileSync(path.join(root, "dist/modes/interactive/theme/dark.json"), "utf8"));
-    const colors = Object.entries(theme.colors).map(([key, value]) => {
-      const color = theme.vars[value] || value;
-      return "--" + key + ":" + (/^#[0-9a-f]{6}$/i.test(color) ? color : "#d4d4d4") + ";";
-    }).join("\n");
+    const vars = theme.vars || {};
+    const color = (value, fallback) => resolveThemeColor(value, vars) || fallback;
+    const colors = Object.entries(theme.colors)
+      .map(([key, value]) => "--" + key + ":" + color(value, "#d4d4d4") + ";")
+      .join("\n");
     const css = fs.readFileSync(path.join(dir, "template.css"), "utf8")
       .replace("{{THEME_VARS}}", () => colors)
-      .replace("{{BODY_BG}}", theme.export?.pageBg || "#18181e")
-      .replace("{{CONTAINER_BG}}", theme.export?.cardBg || "#1e1e24")
-      .replace("{{INFO_BG}}", theme.export?.infoBg || "#3c3728");
+      .replace("{{BODY_BG}}", () => color(theme.export?.pageBg, "#18181e"))
+      .replace("{{CONTAINER_BG}}", () => color(theme.export?.cardBg, "#1e1e24"))
+      .replace("{{INFO_BG}}", () => color(theme.export?.infoBg, "#3c3728"));
     previewAssets = {
       root, dir, fingerprint: templateFingerprint(root),
       template: fs.readFileSync(path.join(dir, "template.html"), "utf8"), css,
@@ -684,30 +817,69 @@ function sessionPreviewData(session, content) {
   return { header, entries, leafId: entries.at(-1)?.id || null, sourceJsonl: content };
 }
 
+function readableTextParts(value, parts, depth = 0) {
+  if (value == null || depth > 6) return;
+  if (typeof value === "string") { parts.push(value); return; }
+  if (Array.isArray(value)) { for (const part of value) readableTextParts(part, parts, depth + 1); return; }
+  if (typeof value !== "object" || value.type === "image") return;
+  if (value.type === "toolCall" && value.arguments != null) {
+    parts.push(typeof value.arguments === "string" ? value.arguments : JSON.stringify(value.arguments));
+    return;
+  }
+  let found = false;
+  for (const key of ["text", "thinking", "content", "output", "stdout", "stderr", "command", "summary", "input"]) {
+    if (!Object.hasOwn(value, key)) continue;
+    found = true;
+    readableTextParts(value[key], parts, depth + 1);
+  }
+  if (!found && depth > 0) parts.push(JSON.stringify(value));
+}
+
+function matchingLinesFromEntries(entries, query) {
+  const needle = query.toLowerCase();
+  if (!needle) return [];
+  const hits = [];
+  entries.forEach((entry, index) => {
+    const parts = [];
+    readableTextParts(entry.type === "message" ? entry.message : entry, parts);
+    let lineNumber = 0;
+    for (const part of parts) for (const line of part.split(/\r\n|\n|\r/)) {
+      lineNumber++;
+      if (line.toLowerCase().includes(needle)) {
+        hits.push({ id: entry.id, number: index + 1, line: lineNumber, role: entry.message?.role || entry.type, text: line });
+      }
+    }
+  });
+  return hits;
+}
+
 // 预览缓存键用磁盘上的真实 mtime/size，而不是可能过期的内存快照，否则会话增长后会返回旧预览
 function previewCacheKey(session, previewMode) {
   const st = statOf(session.filePath);
   return session.filePath + ":" + (st ? st.mtimeMs + ":" + st.size : session.mtime) + ":" + (previewMode ? 1 : 0);
 }
 
-function renderSessionPreview(session, content, previewMode, initialSearch = "") {
+function renderSessionPreview(session, content, previewMode, initialSearch = "", fullPreview = false) {
   const assets = loadPreviewAssets();
   const safeSearch = previewMode && typeof initialSearch === "string" ? initialSearch.trim().slice(0, 500) : "";
-  const cacheKey = previewCacheKey(session, previewMode) + ":q=" + safeSearch;
+  const showAll = previewMode && fullPreview;
+  const cacheKey = previewCacheKey(session, previewMode) + ":full=" + (showAll ? 1 : 0) + ":q=" + safeSearch;
   const cached = previewCache.get(cacheKey);
   if (cached) return cached;
   const data = sessionPreviewData(session, content);
+  const matchLines = previewMode && safeSearch ? matchingLinesFromEntries(data.entries, safeSearch) : [];
   let truncationNote = "";
   if (previewMode) {
-    // 内嵌预览轻量化：只渲染前 400 条，不携带全量 JSONL；完整内容走「导出 HTML」。
+    // 内嵌预览默认只渲染前 400 条；用户可在提示条中按需加载完整对话。
     const PREVIEW_ENTRY_CAP = 400;
-    if (data.entries.length > PREVIEW_ENTRY_CAP) {
+    if (!showAll && data.entries.length > PREVIEW_ENTRY_CAP) {
       truncationNote = "当前预览显示前 " + PREVIEW_ENTRY_CAP + " 条消息，共 " + data.entries.length + " 条。";
       data.entries = data.entries.slice(0, PREVIEW_ENTRY_CAP);
       data.leafId = data.entries.at(-1)?.id || null;
     }
     delete data.sourceJsonl;
   }
+  const renderedEntryCount = data.entries.length;
   const payload = Buffer.from(JSON.stringify(data)).toString("base64");
   // 阅读器和离线导出均禁止网络请求；JSONL 下载始终返回原始格式。
   const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
@@ -723,19 +895,287 @@ function renderSessionPreview(session, content, previewMode, initialSearch = "")
   // 提示条跟着内容走，不做 fixed 浮层：预览 iframe 顶部会盖住左侧列表的搜索框。
   // 插到右侧内容区的 header-container，与左侧 sidebar 完全错开。
   const banner = truncationNote
-    ? "<script>window.addEventListener('load',function(){var d=document.createElement('div');d.textContent=" + JSON.stringify(truncationNote) + ";d.style.cssText='margin:0 0 12px;padding:8px 12px;border-radius:6px;font:12px/1.6 -apple-system,system-ui,sans-serif;background:#3c3728;color:#ffd9a0;text-align:center';d.setAttribute('data-truncation-note','');var h=document.getElementById('header-container');if(h){h.appendChild(d);}else{var c=document.getElementById('content')||document.body;c.insertBefore(d,c.firstChild);}});<" + "/script>"
+    ? `<script>
+window.addEventListener('load', function () {
+  var note = document.createElement('div');
+  note.className = 'preview-limit-note';
+  note.setAttribute('data-truncation-note', '');
+  var label = document.createElement('span');
+  label.textContent = ${JSON.stringify(truncationNote)};
+  var button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = '加载全部';
+  button.addEventListener('click', function () {
+    button.disabled = true;
+    button.textContent = '正在加载…';
+    window.parent.postMessage({ type: 'agent-manager-load-all' }, '*');
+  });
+  note.append(label, button);
+  var header = document.getElementById('header-container');
+  if (header) {
+    function keepNote() { if (!header.contains(note)) header.appendChild(note); }
+    keepNote();
+    new MutationObserver(keepNote).observe(header, { childList: true });
+  } else {
+    var content = document.getElementById('content') || document.body;
+    content.insertBefore(note, content.firstChild);
+  }
+});
+</script>`
     : "";
-  // 从左侧会话搜索继承关键词：填入 Pi 预览的树搜索框，触发过滤并打开首条命中。
-  const initialSearchScript = safeSearch
-    ? "<script>window.addEventListener('load',function(){var q=" + JSON.stringify(safeSearch) + ";var input=document.getElementById('tree-search');if(!input)return;input.value=q;input.dispatchEvent(new Event('input',{bubbles:true}));setTimeout(function(){var first=document.querySelector('.tree-node');if(first)first.click();},0);});<" + "/script>"
-    : "";
+  // Pi 的搜索只过滤左侧树；右侧消息每次切换分支都会重新生成，需要同步标出正文命中词。
+  const previewSearchJs = previewMode ? String.raw`
+(function () {
+  var input = document.getElementById('tree-search');
+  var messages = document.getElementById('messages');
+  if (!input || !messages) return;
+  var initialQuery = ${JSON.stringify(safeSearch).replace(/</g, "\\u003c")};
+  var pending = false;
+  var observer = new MutationObserver(scheduleHighlight);
+
+  function highlight() {
+    pending = false;
+    observer.disconnect();
+    messages.querySelectorAll('mark.agent-manager-search-hit').forEach(function (mark) {
+      var parent = mark.parentNode;
+      mark.replaceWith(document.createTextNode(mark.textContent));
+      parent.normalize();
+    });
+    var terms = Array.from(new Set(input.value.toLowerCase().split(/\s+/).filter(Boolean)));
+    if (terms.length) {
+      var walker = document.createTreeWalker(messages, NodeFilter.SHOW_TEXT);
+      var nodes = [];
+      for (var node; (node = walker.nextNode());) {
+        if (node.nodeValue && node.parentElement && !node.parentElement.closest('button, script, style, textarea')) nodes.push(node);
+      }
+      nodes.forEach(function (node) {
+        var value = node.nodeValue;
+        var folded = value.toLowerCase();
+        var start = 0;
+        var fragment = document.createDocumentFragment();
+        var found = false;
+        while (start < value.length) {
+          var at = -1;
+          var length = 0;
+          terms.forEach(function (term) {
+            var index = folded.indexOf(term, start);
+            if (index !== -1 && (at === -1 || index < at || (index === at && term.length > length))) {
+              at = index;
+              length = term.length;
+            }
+          });
+          if (at === -1) break;
+          if (at > start) fragment.appendChild(document.createTextNode(value.slice(start, at)));
+          var mark = document.createElement('mark');
+          mark.className = 'agent-manager-search-hit';
+          mark.textContent = value.slice(at, at + length);
+          fragment.appendChild(mark);
+          start = at + length;
+          found = true;
+        }
+        if (found) {
+          if (start < value.length) fragment.appendChild(document.createTextNode(value.slice(start)));
+          node.replaceWith(fragment);
+        }
+      });
+    }
+    observer.observe(messages, { childList: true, subtree: true });
+  }
+
+  function scheduleHighlight() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(highlight);
+  }
+
+  observer.observe(messages, { childList: true, subtree: true });
+  input.addEventListener('input', scheduleHighlight);
+  if (initialQuery) {
+    input.value = initialQuery;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    setTimeout(function () {
+      var first = document.querySelector('.tree-node');
+      if (first) first.click();
+    }, 0);
+  }
+  scheduleHighlight();
+})();
+` : "";
+  const previewMatchJs = previewMode ? String.raw`
+(function () {
+  var input = document.getElementById('tree-search');
+  var filters = document.querySelector('.sidebar-filters');
+  var tree = document.getElementById('tree-container');
+  var status = document.getElementById('tree-status');
+  var sessionData = document.getElementById('session-data');
+  if (!input || !filters || !tree || !status || !sessionData) return;
+
+  var button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'filter-btn';
+  button.textContent = 'Match';
+  button.title = 'Show every matching text line';
+  filters.insertBefore(button, filters.querySelector('.sidebar-close'));
+
+  var list = document.createElement('div');
+  list.id = 'agent-manager-match-list';
+  list.hidden = true;
+  tree.after(list);
+  var active = false;
+  var renderTimer = null;
+  var hits = ${JSON.stringify(matchLines).replace(/</g, "\\u003c")};
+  var indexedQuery = ${JSON.stringify(safeSearch).replace(/</g, "\\u003c")};
+  var renderedEntryCount = ${renderedEntryCount};
+
+  function appendHighlightedLine(target, line, query) {
+    var folded = line.toLowerCase();
+    var needle = query.toLowerCase();
+    var start = 0;
+    for (var at; (at = folded.indexOf(needle, start)) !== -1;) {
+      target.appendChild(document.createTextNode(line.slice(start, at)));
+      var mark = document.createElement('mark');
+      mark.textContent = line.slice(at, at + query.length);
+      target.appendChild(mark);
+      start = at + query.length;
+    }
+    target.appendChild(document.createTextNode(line.slice(start)));
+  }
+
+  function renderMatches() {
+    if (!active) return;
+    var query = input.value.trim().slice(0, 500);
+    list.replaceChildren();
+    if (!query) {
+      list.textContent = 'Enter a keyword to list matching lines.';
+      return;
+    }
+    if (query !== indexedQuery) {
+      list.textContent = 'Loading matching lines…';
+      window.parent.postMessage({ type: 'agent-manager-match-query', q: query }, '*');
+      return;
+    }
+    var summary = document.createElement('div');
+    summary.className = 'agent-match-summary';
+    summary.textContent = hits.length + (hits.length === 1 ? ' matching line' : ' matching lines');
+    list.appendChild(summary);
+    var fragment = document.createDocumentFragment();
+    hits.forEach(function (hit) {
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'agent-match-row';
+      var meta = document.createElement('span');
+      meta.className = 'agent-match-meta';
+      meta.textContent = '#' + hit.number + ':' + hit.line + ' · ' + hit.role;
+      var text = document.createElement('span');
+      text.className = 'agent-match-text';
+      appendHighlightedLine(text, hit.text, query);
+      row.append(meta, text);
+      row.addEventListener('click', function () {
+        if (hit.number > renderedEntryCount) {
+          window.parent.postMessage({ type: 'agent-manager-open-match', id: hit.id, q: query }, '*');
+          return;
+        }
+        var target = document.getElementById('entry-' + hit.id);
+        if (target) { target.scrollIntoView({ block: 'center' }); return; }
+        var node = Array.from(tree.querySelectorAll('.tree-node')).find(function (item) { return item.dataset.id === hit.id; });
+        if (node) node.click();
+        else window.parent.postMessage({ type: 'agent-manager-open-match', id: hit.id, q: query }, '*');
+      });
+      fragment.appendChild(row);
+    });
+    list.appendChild(fragment);
+  }
+
+  function showMatches() {
+    active = true;
+    filters.querySelectorAll('.filter-btn').forEach(function (item) { item.classList.remove('active'); });
+    button.classList.add('active');
+    tree.hidden = true;
+    status.hidden = true;
+    list.hidden = false;
+    renderMatches();
+  }
+
+  button.addEventListener('click', showMatches);
+  filters.addEventListener('click', function (event) {
+    var selected = event.target.closest('.filter-btn');
+    if (!selected || selected === button) return;
+    active = false;
+    list.hidden = true;
+    tree.hidden = false;
+    status.hidden = false;
+    clearTimeout(renderTimer);
+  });
+  input.addEventListener('input', function () {
+    if (!active) return;
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(renderMatches, 150);
+  });
+  if (new URLSearchParams(window.location.search).get('view') === 'matches') showMatches();
+})();
+` : "";
+  // 宽表格在窄预览里会拖出整页横向滚动条；给每张表格包一层横向滚动容器，
+  // 表格保持 Pi 原本的 100% 宽度，超宽时才在自己的容器里滚动。
+  const previewTableJs = previewMode ? String.raw`
+(function () {
+  var messages = document.getElementById('messages');
+  if (!messages) return;
+  function wrapTables() {
+    messages.querySelectorAll('table').forEach(function (table) {
+      var parent = table.parentElement;
+      if (parent && parent.classList.contains('agent-manager-table')) return;
+      var box = document.createElement('div');
+      box.className = 'agent-manager-table';
+      table.parentNode.insertBefore(box, table);
+      box.appendChild(table);
+    });
+  }
+  new MutationObserver(wrapTables).observe(messages, { childList: true, subtree: true });
+  wrapTables();
+})();
+` : "";
+  const scrollbarCss = `
+* { scrollbar-width: none !important; }
+*::-webkit-scrollbar { display: none !important; width: 0; height: 0; }
+` + (previewMode ? `
+html, body { height: 100%; overflow: hidden; }
+#app { height: 100%; min-height: 0; }
+#content { min-height: 0; overflow-y: scroll; overflow-x: hidden; scrollbar-width: auto !important; scrollbar-color: #777782 #25252d; }
+#content::-webkit-scrollbar { display: block !important; width: 14px !important; }
+#content::-webkit-scrollbar-track { background: #25252d; }
+#content::-webkit-scrollbar-thumb { background: #777782; border: 3px solid #25252d; border-radius: 999px; }
+#content::-webkit-scrollbar-thumb:hover { background: #a0a0aa; }
+/* 思考内容里有长路径/长 token，pre-wrap 不会断词，会撑出整页横向滚动条。 */
+.thinking-text { overflow-wrap: anywhere; }
+/* 宽 markdown 表格会把 #content 撑出整页横向滚动条；由 previewTableJs 包一层滚动容器，
+   表格自己横向滚动，窄表格仍然占满宽度。 */
+.agent-manager-table { max-width: 100%; overflow-x: auto; scrollbar-width: auto !important; scrollbar-color: #777782 #25252d; }
+.agent-manager-table::-webkit-scrollbar { display: block !important; height: 10px !important; }
+.agent-manager-table::-webkit-scrollbar-track { background: #25252d; }
+.agent-manager-table::-webkit-scrollbar-thumb { background: #777782; border: 2px solid #25252d; border-radius: 999px; }
+.agent-manager-table::-webkit-scrollbar-thumb:hover { background: #a0a0aa; }
+mark.agent-manager-search-hit { background: #ffdb66 !important; color: #1d2430 !important; border-radius: 2px; padding: 0 1px; }
+#agent-manager-match-list { flex: 1; min-height: 0; overflow: auto; padding: 4px 8px; color: var(--text); }
+#agent-manager-match-list[hidden], #tree-container[hidden], #tree-status[hidden] { display: none !important; }
+.agent-match-summary { position: sticky; top: 0; z-index: 1; padding: 6px 4px 8px; background: var(--container-bg); color: var(--muted); font-size: 11px; }
+.agent-match-row { display: block; width: 100%; margin: 0 0 4px; padding: 7px 8px; border: 1px solid var(--dim); border-radius: 4px; background: transparent; color: var(--text); text-align: left; cursor: pointer; font: inherit; }
+.agent-match-row:hover { background: var(--selectedBg); }
+.agent-match-meta { display: block; margin-bottom: 3px; color: var(--muted); font-size: 10px; }
+.agent-match-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.agent-match-text mark { background: #ffdb66; color: #1d2430; border-radius: 2px; }
+.preview-limit-note { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; padding: 8px 12px; border-radius: 6px; background: #3c3728; color: #ffd9a0; font: 12px/1.6 -apple-system, system-ui, sans-serif; text-align: center; }
+.preview-limit-note button { padding: 3px 10px; border: 1px solid #cda662; border-radius: 5px; background: #57452a; color: #fff0cf; cursor: pointer; font: inherit; }
+.preview-limit-note button:hover { background: #705936; }
+.preview-limit-note button:disabled { opacity: .65; cursor: wait; }
+.download-json-btn { display: none !important; }
+` : "");
   const html = assets.template
     .replace("<head>", () => '<head><meta http-equiv="Content-Security-Policy" content="' + policy + '">')
-    .replace("{{CSS}}", () => assets.css + "\n* { scrollbar-width: none !important; }\n*::-webkit-scrollbar { display: none !important; width: 0; height: 0; }\n" + (previewMode ? ".download-json-btn { display: none !important; }\n" : ""))
-    .replace("{{JS}}", () => assets.js + "\n" + downloadScript)
+    .replace("{{CSS}}", () => assets.css + scrollbarCss)
+    .replace("{{JS}}", () => assets.js + "\n" + downloadScript + previewSearchJs + previewMatchJs + previewTableJs)
     .replace("{{SESSION_DATA}}", () => payload)
     .replace("{{MARKED_JS}}", () => assets.marked)
-    .replace("{{HIGHLIGHT_JS}}", () => assets.highlight) + banner + initialSearchScript;
+    .replace("{{HIGHLIGHT_JS}}", () => assets.highlight) + banner;
   if (html.length <= 2 * 1024 * 1024) {
     // 只缓存小结果，避免大 HTML 长期占用内存；超限时丢弃最老的一条
     if (previewCache.size >= 4) previewCache.delete(previewCache.keys().next().value);
@@ -840,8 +1280,8 @@ const server = http.createServer(async (req, res) => {
       if (!safeResolveReal(p)) return send(res, 403, { error: "文件真实路径越权" });
       const content = readText(p);
       if (content === null) return send(res, 404, { error: "会话读取失败" });
-      // inline=1 用于页面内嵌预览，走轻量渲染；不带 inline 的接口仍可导出完整内容。
-      const html = renderSessionPreview(session, content, url.searchParams.get("inline") === "1", url.searchParams.get("q") || "");
+      // inline=1 默认走轻量预览，full=1 按需显示完整对话；不带 inline 则导出完整 HTML。
+      const html = renderSessionPreview(session, content, url.searchParams.get("inline") === "1", url.searchParams.get("q") || "", url.searchParams.get("full") === "1");
       const filename = (session.agent + "-" + session.sessionId).replace(/[^a-zA-Z0-9_-]/g, "_") + ".html";
       return send(res, 200, html, "html", {
         "Content-Disposition": (url.searchParams.get("inline") === "1" ? "inline" : "attachment") + '; filename="' + filename + '"',
@@ -870,11 +1310,12 @@ const server = http.createServer(async (req, res) => {
       const SEARCH_READ_CAP = 4 * 1024 * 1024;
       const paths = [];
       const snippets = {};
+      const candidates = await searchCandidateFiles(scope.filter((s) => stats.get(s.filePath)).map((s) => s.filePath), q);
       for (let i = 0; i < scope.length; i++) {
         const s = scope[i];
         if (!stats.get(s.filePath)) continue; // 文件已消失
         let snippet = metadataSnippet(s, q);
-        if (!snippet) {
+        if (!snippet && (candidates === null || candidates.has(s.filePath))) {
           const content = readTextHead(s.filePath, SEARCH_READ_CAP);
           if (content) {
             // q 已小写化：先按原样查（无分配），仅当存在大小写差异时才整体小写化
@@ -1523,6 +1964,32 @@ function renderDetail() {
       this.textContent = wide ? '↩ 返回列表' : '⛶ 放大';
     });
 }
+
+window.addEventListener('message', function (event) {
+  var type = event.data && event.data.type;
+  if (!['agent-manager-load-all', 'agent-manager-match-query', 'agent-manager-open-match'].includes(type) || !cur.selSession) return;
+  var frame = $('previewFrame');
+  if (!frame || event.source !== frame.contentWindow) return;
+  var url = new URL(frame.src, window.location.href);
+  var before = url.href;
+  if (type === 'agent-manager-load-all') {
+    url.searchParams.set('full', '1');
+    if (event.data.view === 'matches') url.searchParams.set('view', 'matches');
+  } else if (type === 'agent-manager-match-query') {
+    url.searchParams.delete('full');
+    url.searchParams.delete('targetId');
+    url.searchParams.delete('leafId');
+    url.searchParams.set('view', 'matches');
+  } else {
+    if (typeof event.data.id !== 'string' || !event.data.id || event.data.id.length > 500) return;
+    url.searchParams.set('full', '1');
+    url.searchParams.set('view', 'matches');
+    url.searchParams.set('targetId', event.data.id);
+    url.searchParams.set('leafId', event.data.id);
+  }
+  if (typeof event.data.q === 'string') url.searchParams.set('q', event.data.q.trim().slice(0, 500));
+  if (url.href !== before) frame.src = url.pathname + url.search;
+});
 
 function renderAll() {
   renderAgentTabs();
