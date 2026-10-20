@@ -3,27 +3,15 @@
 单文件 Node 服务（`server.js`），把本机各 Coding Agent 的会话记录集中到一个网页里浏览、搜索和清理。
 端口 `9876`，仅监听 `127.0.0.1`。
 
-## 运行方式
+## 运行
 
-由 macOS launchd 用户级 LaunchAgent 管理（`~/Library/LaunchAgents/com.agent-manager.plist`，`KeepAlive=true`，开机自启）。
+需要 Node.js 20+。
 
 ```bash
-# 重启
-launchctl kickstart -k gui/$(id -u)/com.agent-manager
-
-# 停止 / 启动
-launchctl bootout gui/$(id -u)/com.agent-manager
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.agent-manager.plist
-
-# 验证
-launchctl list | grep agent-manager
-curl -s -o /dev/null -w "%{http_code}\n" http://localhost:9876/
+npm start          # 或 node server.js
 ```
 
-日志：`~/.agent-manager/service.log`
-
-> 不要用 `nohup` / 手动 `node server.js` 启动（会和 launchd 抢端口）；不要 `kill` 后当作已停止（KeepAlive 会自动拉起）。
-> `agent-manager.service` 是已废弃的 Fedora systemd 单元，仅作存档，**禁止在本机 bootstrap**。
+打开 `http://localhost:9876/`。
 
 ## 测试
 

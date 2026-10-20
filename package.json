@@ -3,12 +3,22 @@
   "version": "1.0.0",
   "private": true,
   "description": "本机 Coding Agent（Qoder/Codex/Claude/Pi）会话管理器",
+  "license": "MIT",
+  "author": "yinyu985",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinyu985/agent-manager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yinyu985/agent-manager/issues"
+  },
+  "homepage": "https://github.com/yinyu985/agent-manager#readme",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "test": "node --test"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   }
 }

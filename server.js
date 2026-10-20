@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 本地 Coding Agent 会话管理器；由 macOS launchd 管理，重启方式见 AGENTS.md。
+// 本地 Coding Agent 会话管理器。
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
