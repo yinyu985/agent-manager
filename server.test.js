@@ -18,7 +18,7 @@ function setup(t, overrides = {}, env = {}) {
     const processProxy = Object.create(process);
     processProxy.env = { ...process.env, ...env };
     const context = vm.createContext({
-      module, console: { log() {}, error() {} }, Buffer, URL, process: processProxy,
+      module, __dirname, console: { log() {}, error() {} }, Buffer, URL, process: processProxy,
       require(name) {
         if (name === 'os') return { homedir: () => home };
         if (name === 'fs') return { ...fs, ...overrides };
@@ -328,20 +328,7 @@ test('preview conversion keeps tool calls/results and excludes developer instruc
 });
 
 test('inline preview can load every entry without embedding the raw JSONL', async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-manager-pi-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const writeAsset = (rel, value) => {
-    const file = path.join(root, rel);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, value);
-  };
-  writeAsset('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script id="session-data">{{SESSION_DATA}}</script><script>{{JS}}</script>{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
-  writeAsset('dist/core/export-html/template.css', 'body{}');
-  writeAsset('dist/core/export-html/template.js', '');
-  writeAsset('dist/core/export-html/vendor/marked.min.js', '');
-  writeAsset('dist/core/export-html/vendor/highlight.min.js', '');
-  writeAsset('dist/modes/interactive/theme/dark.json', JSON.stringify({ colors: {}, vars: {}, export: {} }));
-  const { app, write } = setup(t, {}, { PI_PACKAGE_DIR: root });
+  const { app, write } = setup(t);
   const file = write('.codex/sessions/rollout-full.jsonl', jsonl(
     { type: 'session_meta', payload: { id: 'full', cwd: '/project' } },
     ...Array.from({ length: 401 }, (_, i) => ({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: i === 0 ? 'job-42 prod\njob-42 staging' : i === 400 ? 'deploy job-42 dev' : 'message ' + i }] } })),
@@ -355,7 +342,7 @@ test('inline preview can load every entry without embedding the raw JSONL', asyn
   const base = '/api/session/export?inline=1&q=job-42&path=' + encodeURIComponent(file);
   const compact = await request(base);
   const full = await request(base + '&full=1');
-  const payload = html => JSON.parse(Buffer.from(html.match(/<script id="session-data">([^<]+)<\/script>/)[1], 'base64').toString());
+  const payload = html => JSON.parse(Buffer.from(html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/)[1], 'base64').toString());
   assert.equal(compact.status, 200);
   assert.equal(full.status, 200);
   assert.match(compact.headers['Content-Disposition'], /^inline/);
@@ -409,7 +396,7 @@ test('inline preview can load every entry without embedding the raw JSONL', asyn
   assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('view'), 'matches');
   assert.equal(new URL(frame.src, outerWindow.location.href).searchParams.get('targetId'), null);
 
-  const mainScript = [...full.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]).find(x => x.includes("var filters = document.querySelector('.sidebar-filters')"));
+  const mainScript = full.body.match(/<script id="agent-manager-reader">([\s\S]*?)<\/script>/)[1];
   const matchStart = mainScript.indexOf("(function () {\n  var input = document.getElementById('tree-search');\n  var filters");
   const matchEndMarker = '\n})();';
   const matchScript = mainScript.slice(matchStart, mainScript.indexOf(matchEndMarker, matchStart) + matchEndMarker.length);
@@ -467,7 +454,7 @@ test('inline preview can load every entry without embedding the raw JSONL', asyn
   assert.equal(matchList.hidden, true);
   assert.equal(tree.hidden, false);
 
-  const compactMainScript = [...compact.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]).find(x => x.includes("var filters = document.querySelector('.sidebar-filters')"));
+  const compactMainScript = compact.body.match(/<script id="agent-manager-reader">([\s\S]*?)<\/script>/)[1];
   const compactStart = compactMainScript.indexOf("(function () {\n  var input = document.getElementById('tree-search');\n  var filters");
   const compactMatchScript = compactMainScript.slice(compactStart, compactMainScript.indexOf(matchEndMarker, compactStart) + matchEndMarker.length);
   const compactInput = new FakeElement('input'); compactInput.value = 'job-42';
@@ -504,27 +491,14 @@ test('inline preview can load every entry without embedding the raw JSONL', asyn
 });
 
 test('preview highlights search terms in message content and after navigation', t => {
-  const { home } = setup(t);
-  const root = path.join(home, 'fake-pi');
-  const writeAsset = (rel, value) => {
-    const file = path.join(root, rel);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, value);
-  };
-  writeAsset('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script>{{JS}}</script>{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
-  writeAsset('dist/core/export-html/template.css', 'body{}');
-  writeAsset('dist/core/export-html/template.js', '');
-  writeAsset('dist/core/export-html/vendor/marked.min.js', '');
-  writeAsset('dist/core/export-html/vendor/highlight.min.js', '');
-  writeAsset('dist/modes/interactive/theme/dark.json', JSON.stringify({ colors: {}, vars: {}, export: {} }));
-  const { app } = setup(t, {}, { PI_PACKAGE_DIR: root });
+  const { app } = setup(t);
   const html = app.renderSessionPreview(
     { agent: 'codex', filePath: '/missing.jsonl', sessionId: 'id', projectPath: '/p', mtime: 1 },
     jsonl({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Needle' }] } }),
     true, 'Needle',
   );
   assert.match(html, /mark\.agent-manager-search-hit/);
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const script = html.match(/<script id="agent-manager-reader">([\s\S]*?)<\/script>/)[1];
 
   class Node {
     constructor(type, value = '') { this.nodeType = type; this.nodeValue = type === 3 ? value : null; this.children = []; this.parentNode = null; this.className = ''; this.tagName = ''; }
@@ -735,77 +709,35 @@ test('adoptState keeps filters/search/selection and drops vanished entries', t =
   assert.deepEqual(plain(c.selected), { '/a.jsonl': true });
 });
 
-test('preview assets reload when the Pi template on disk changes', t => {
-  const { home, load } = setup(t);
-  // 造一个假 Pi 安装目录，绝不碰真实的 Pi 安装。
-  const root = path.join(home, 'fake-pi');
-  const dir = path.join(root, 'dist/core/export-html');
-  const themeDir = path.join(root, 'dist/modes/interactive/theme');
-  fs.mkdirSync(path.join(dir, 'vendor'), { recursive: true });
-  fs.mkdirSync(themeDir, { recursive: true });
-  const write = (rel, text) => { fs.writeFileSync(path.join(root, rel), text); return path.join(root, rel); };
-  write('dist/core/export-html/template.html', '<html>{{CSS}}{{JS}}{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</html>');
-  write('dist/core/export-html/template.css', 'body{}');
-  write('dist/core/export-html/template.js', 'var a=1;');
-  write('dist/core/export-html/vendor/marked.min.js', '/*marked*/');
-  write('dist/core/export-html/vendor/highlight.min.js', '/*hl*/');
-  write('dist/modes/interactive/theme/dark.json', JSON.stringify({ colors: {}, vars: {}, export: {} }));
+test('preview and HTML export use bundled Markdown assets without a Pi installation', t => {
+  const { app } = setup(t, {
+    readFileSync(file, ...args) {
+      assert.doesNotMatch(file, /pi-coding-agent|dist\/core\/export-html/);
+      return fs.readFileSync(file, ...args);
+    },
+  }, { PATH: '', PI_PACKAGE_DIR: '/missing-pi' });
+  const session = { agent: 'codex', filePath: '/missing.jsonl', sessionId: 'id', projectPath: '/p', mtime: 1 };
+  for (const inline of [true, false]) {
+    const html = app.renderSessionPreview(session, '', inline);
+    assert.doesNotMatch(html, /\{\{[A-Z_]+\}\}|okhsl\(|<script\b[^>]*\bsrc=/);
+    assert.match(html, /--text:#dee0e1;/);
+    assert.match(html, /--body-bg: #21252c;/);
+    assert.match(html, /--container-bg: #282c34;/);
+    assert.match(html, /Copyright \(c\) 2026 Earendil Inc\./);
+    assert.match(html, /BSD 3-Clause License/);
 
-  const app = setup(t, {}, { PI_PACKAGE_DIR: root }).load();
-  const first = app.loadPreviewAssets();
-  assert.equal(first.root, root);
-  assert.match(first.fingerprint, /template\.html:\d/);
-  assert.equal(app.loadPreviewAssets(), first, 'unchanged template reuses cached assets');
-
-  // 模拟 Pi 升级：模板内容变化后指纹必须改变并重读。
-  write('dist/core/export-html/template.html', '<html>UPGRADED {{CSS}}{{JS}}{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</html>');
-  const second = app.loadPreviewAssets();
-  assert.notEqual(second.fingerprint, first.fingerprint);
-  assert.notEqual(second, first);
-  assert.match(second.template, /UPGRADED/);
-});
-
-test('preview resolves Pi okhsl theme colors to hex so dark mode stays dark', t => {
-  const { home } = setup(t);
-  // 造一个假 Pi 安装目录，绝不碰真实的 Pi 安装。颜色取真实 dark.json 的值。
-  const root = path.join(home, 'okhsl-pi');
-  const write = (rel, value) => { const file = path.join(root, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, value); };
-  write('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script>{{JS}}</script>{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
-  write('dist/core/export-html/template.css', ':root{ {{THEME_VARS}} --body-bg: {{BODY_BG}}; --container-bg: {{CONTAINER_BG}}; --info-bg: {{INFO_BG}}; }');
-  write('dist/core/export-html/template.js', 'var a=1;');
-  write('dist/core/export-html/vendor/marked.min.js', '/*m*/');
-  write('dist/core/export-html/vendor/highlight.min.js', '/*h*/');
-  write('dist/modes/interactive/theme/dark.json', JSON.stringify({
-    vars: { text: 'okhsl(234 3% 89%)', muted: 'okhsl(229 6% 67%)', blueBg: 'okhsl(233 41% 24%)' },
-    colors: { text: 'text', muted: 'muted', accent: 'okhsl(295 50% 67%)', error: 'okhsl(20 72% 67%)', userMessageBg: 'blueBg', borderMuted: '#123456' },
-    export: { pageBg: 'okhsl(262 14% 16%)', cardBg: 'okhsl(264 13% 19%)', infoBg: 'okhsl(53 51% 24%)' },
-  }));
-  const css = setup(t, {}, { PI_PACKAGE_DIR: root }).load().loadPreviewAssets().css;
-  // 期望值与 Pi 自己的 getResolvedThemeColors/getThemeExportColors 一致
-  assert.match(css, /--text:#dee0e1;/);
-  assert.match(css, /--muted:#9da5a9;/);
-  assert.match(css, /--accent:#a798d7;/);
-  assert.match(css, /--error:#ea7f81;/);
-  assert.match(css, /--userMessageBg:#213b49;/);
-  assert.match(css, /--borderMuted:#123456;/);
-  assert.match(css, /--body-bg: #21252c;/);
-  assert.match(css, /--container-bg: #282c34;/);
-  assert.match(css, /--info-bg: #4e2f1b;/);
-  // 浏览器不认 okhsl()，漏一个就会让那段配色回退成白底浅字
-  assert.doesNotMatch(css, /okhsl\(/);
+    const context = vm.createContext({});
+    vm.runInContext('globalThis.window = globalThis;', context);
+    const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), match => match[1]);
+    const [marked, cjk, highlight] = scripts;
+    for (const script of [marked, cjk, highlight]) vm.runInContext(script, context);
+    assert.equal(vm.runInContext('marked.use(markedCjkFriendly()).parse("前文**（测试）**后文").trim()', context), '<p>前文<strong>（测试）</strong>后文</p>');
+    assert.match(vm.runInContext('hljs.highlight("const x = 1;", { language: "javascript" }).value', context), /class="hljs-keyword">const/);
+  }
 });
 
 test('inline preview clips page overflow and scrolls wide tables on their own', t => {
-  const { home } = setup(t);
-  const root = path.join(home, 'layout-pi');
-  const write = (rel, value) => { const file = path.join(root, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, value); };
-  write('dist/core/export-html/template.html', '<html><head><style>{{CSS}}</style></head><body><script>{{JS}}</script>{{SESSION_DATA}}{{MARKED_JS}}{{HIGHLIGHT_JS}}</body></html>');
-  write('dist/core/export-html/template.css', 'body{}');
-  write('dist/core/export-html/template.js', 'var a=1;');
-  write('dist/core/export-html/vendor/marked.min.js', '/*m*/');
-  write('dist/core/export-html/vendor/highlight.min.js', '/*h*/');
-  write('dist/modes/interactive/theme/dark.json', JSON.stringify({ colors: {}, vars: {}, export: {} }));
-  const app = setup(t, {}, { PI_PACKAGE_DIR: root }).load();
+  const { app } = setup(t);
   const html = app.renderSessionPreview(
     { agent: 'codex', filePath: '/missing.jsonl', sessionId: 'id', projectPath: '/p', mtime: 1 },
     jsonl({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] } }),
@@ -816,31 +748,6 @@ test('inline preview clips page overflow and scrolls wide tables on their own', 
   assert.match(html, /\.agent-manager-table \{[^}]*overflow-x: auto/);
   assert.match(html, /\.thinking-text \{ overflow-wrap: anywhere; \}/);
   assert.match(html, /box\.className = 'agent-manager-table'/);
-});
-
-test('preview assets are found through PI_PACKAGE_DIR', t => {
-  const { home } = setup(t);
-  const root = path.join(home, 'env-pi');
-  const dir = path.join(root, 'dist/core/export-html');
-  fs.mkdirSync(path.join(dir, 'vendor'), { recursive: true });
-  fs.mkdirSync(path.join(root, 'dist/modes/interactive/theme'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'template.html'), '<html>{{CSS}}</html>');
-  fs.writeFileSync(path.join(dir, 'template.css'), 'body{}');
-  fs.writeFileSync(path.join(dir, 'template.js'), 'var a=1;');
-  fs.writeFileSync(path.join(dir, 'vendor/marked.min.js'), '/*m*/');
-  fs.writeFileSync(path.join(dir, 'vendor/highlight.min.js'), '/*h*/');
-  fs.writeFileSync(path.join(root, 'dist/modes/interactive/theme/dark.json'), JSON.stringify({ colors: {}, vars: {}, export: {} }));
-
-  const { load } = setup(t, {}, { PI_PACKAGE_DIR: root });
-  const app = load();
-  assert.equal(app.loadPreviewAssets().root, root);
-});
-
-test('template fingerprint reports missing assets instead of throwing', t => {
-  const { app } = setup(t);
-  const fp = app.templateFingerprint('/tmp/definitely-not-a-pi-install');
-  assert.match(fp, /template\.html:missing/);
-  assert.match(fp, /dark\.json:missing/);
 });
 
 test('search snippets strip JSONL escaping and locate the hit message', t => {

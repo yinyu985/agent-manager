@@ -1,6 +1,6 @@
 # Agent 会话管理器
 
-单文件 Node 服务（server.js），HTML/CSS/JS 全部内嵌，端口 9876。
+本地 Node 服务（`server.js`），端口 9876。主页面内嵌在 `server.js`，会话阅读器资源在 `vendor/pi-reader/`。
 
 数据源是本机 Agent 目录（`~/.qoder`、`~/.codex`、`~/.claude`、`~/.pi`）。Linux 下会额外扫描 `/Users/<用户>`，同一份代码会同时看到两边的会话。
 

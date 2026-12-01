@@ -587,171 +587,19 @@ function rescan() {
   return state;
 }
 
-// Pi 的主题色现在写成 okhsl(...)，浏览器没有这个颜色函数，直接塞进 CSS 变量会让
-// 背景/文字回退成默认的白底浅字。这里按 Pi 自己的算法（pi-tui oklab.js，Björn Ottosson
-// 的 OKHSL 参考实现）换算成 hex，保证内嵌预览与 Pi 导出的配色一致。
-const OKHSL_K1 = 0.206;
-const OKHSL_K2 = 0.03;
-const OKHSL_K3 = (1 + OKHSL_K1) / (1 + OKHSL_K2);
-const OKLAB_LAB_TO_LMS = [[1, 0.3963377773761749, 0.2158037573099136], [1, -0.1055613458156586, -0.0638541728258133], [1, -0.0894841775298119, -1.2914855480194092]];
-const OKLAB_LMS_TO_LINEAR_SRGB = [[4.0767416360759583, -3.3077115392580629, 0.2309699031821043], [-1.2684379732850315, 2.6097573492876882, -0.341319376002657], [-0.0041960761386756, -0.7034186179359362, 1.7076146940746117]];
-const OKLAB_SATURATION_FIT = [
-  { edge: [-1.8817031, -0.80936501], fit: [1.19086277, 1.76576728, 0.59662641, 0.75515197, 0.56771245] },
-  { edge: [1.8144408, -1.19445267], fit: [0.73956515, -0.45954404, 0.08285427, 0.12541073, -0.14503204] },
-  { edge: [0.13110758, 1.81333971], fit: [1.35733652, -0.00915799, -1.1513021, -0.50559606, 0.00692167] },
-];
-function dot3(row, values) { return row[0] * values[0] + row[1] * values[1] + row[2] * values[2]; }
-function oklabToLinearSrgb(L, a, b) {
-  const cubed = OKLAB_LAB_TO_LMS.map((row) => (row[0] * L + row[1] * a + row[2] * b) ** 3);
-  return OKLAB_LMS_TO_LINEAR_SRGB.map((row) => dot3(row, cubed));
-}
-function oklabLmsSlopes(a, b) { return OKLAB_LAB_TO_LMS.map((row) => row[1] * a + row[2] * b); }
-function okhslMaxSaturation(a, b) {
-  const index = OKLAB_SATURATION_FIT.findIndex((entry, i) => i === 2 || entry.edge[0] * a + entry.edge[1] * b > 1);
-  const [k0, k1, k2, k3, k4] = OKLAB_SATURATION_FIT[index].fit;
-  const weights = OKLAB_LMS_TO_LINEAR_SRGB[index];
-  const saturation = k0 + k1 * a + k2 * b + k3 * a * a + k4 * a * b;
-  const slopes = oklabLmsSlopes(a, b);
-  const base = slopes.map((k) => 1 + saturation * k);
-  const f = dot3(weights, base.map((value) => value ** 3));
-  const f1 = dot3(weights, base.map((value, i) => 3 * slopes[i] * value ** 2));
-  const f2 = dot3(weights, base.map((value, i) => 6 * slopes[i] ** 2 * value));
-  return saturation - (f * f1) / (f1 * f1 - 0.5 * f * f2);
-}
-function okhslCusp(a, b) {
-  const saturation = okhslMaxSaturation(a, b);
-  const lightness = Math.cbrt(1 / Math.max(...oklabToLinearSrgb(1, saturation * a, saturation * b)));
-  return [lightness, lightness * saturation];
-}
-function okhslMaxChroma(a, b, lightness, [cuspL, cuspC]) {
-  if (lightness <= cuspL) return (cuspC * lightness) / cuspL;
-  const t = (cuspC * (lightness - 1)) / (cuspL - 1);
-  const slopes = oklabLmsSlopes(a, b);
-  const lms = slopes.map((k) => lightness + t * k);
-  const cubes = lms.map((value) => value ** 3);
-  const first = lms.map((value, i) => 3 * slopes[i] * value ** 2);
-  const second = lms.map((value, i) => 6 * slopes[i] ** 2 * value);
-  const steps = OKLAB_LMS_TO_LINEAR_SRGB.map((row) => {
-    const f = dot3(row, cubes) - 1;
-    const f1 = dot3(row, first);
-    const f2 = dot3(row, second);
-    const u = f1 / (f1 * f1 - 0.5 * f * f2);
-    return u >= 0 ? -f * u : Number.MAX_VALUE;
-  });
-  return t + Math.min(...steps);
-}
-function okhslChromaStops(L, a, b) {
-  const peak = okhslCusp(a, b);
-  const cMax = okhslMaxChroma(a, b, L, peak);
-  const k = cMax / Math.min(L * (peak[1] / peak[0]), (1 - L) * (peak[1] / (1 - peak[0])));
-  const midS = 0.11516993 + 1 / (7.4477897 + 4.1590124 * b + a * (-2.19557347 + 1.75198401 * b + a * (-2.13704948 - 10.02301043 * b + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a))));
-  const midT = 0.11239642 + 1 / (1.6132032 - 0.68124379 * b + a * (0.40370612 + 0.90148123 * b + a * (-0.27087943 + 0.6122399 * b + a * (0.00299215 - 0.45399568 * b - 0.14661872 * a))));
-  const cMid = 0.9 * k * Math.sqrt(Math.sqrt(1 / (1 / (L * midS) ** 4 + 1 / ((1 - L) * midT) ** 4)));
-  const c0 = Math.sqrt(1 / (1 / (L * 0.4) ** 2 + 1 / ((1 - L) * 0.8) ** 2));
-  return [c0, cMid, cMax];
-}
-function okhslToHex(hue, saturation, lightness) {
-  const L = (lightness * lightness + OKHSL_K1 * lightness) / (OKHSL_K3 * (lightness + OKHSL_K2));
-  let lab = [L, 0, 0];
-  if (L > 0 && L < 1 && saturation > 0) {
-    const angle = (2 * Math.PI * (((hue % 360) + 360) % 360)) / 360;
-    const a = Math.cos(angle);
-    const b = Math.sin(angle);
-    const [c0, cMid, cMax] = okhslChromaStops(L, a, b);
-    let chroma;
-    if (saturation < 0.8) {
-      const t = 1.25 * saturation;
-      const k1 = 0.8 * c0;
-      chroma = (t * k1) / (1 - (1 - k1 / cMid) * t);
-    } else {
-      const t = 5 * (saturation - 0.8);
-      const k1 = (0.2 * cMid ** 2 * 1.25 ** 2) / c0;
-      chroma = cMid + (t * k1) / (1 - (1 - k1 / (cMax - cMid)) * t);
-    }
-    lab = [L, chroma * a, chroma * b];
-  }
-  const channel = (value) => {
-    const encoded = value > 0.0031308 ? 1.055 * value ** (1 / 2.4) - 0.055 : 12.92 * value;
-    return Math.round(Math.min(1, Math.max(0, encoded)) * 255).toString(16).padStart(2, "0");
-  };
-  return "#" + oklabToLinearSrgb(...lab).map(channel).join("");
-}
-// 已是浏览器认识的写法（hex / rgb() / oklch() …）就直接透传，okhsl() 走上面的换算。
-const CSS_COLOR_RE = /^(#[0-9a-f]{3,8}|rgba?\(|hsla?\(|oklch\(|oklab\(|lab\(|lch\(|color\()/i;
-const OKHSL_RE = /^okhsl\(\s*([+-]?[\d.]+)(?:deg)?[\s,]+([\d.]+)%[\s,]+([\d.]+)%\s*\)$/i;
-function resolveThemeColor(value, vars) {
-  let current = value;
-  // 主题文件里颜色可以一路引用 vars 里的名字，逐层展开
-  for (let depth = 0; depth < 8 && typeof current === "string"; depth++) {
-    const name = current.trim();
-    if (!name || !Object.hasOwn(vars, name)) break;
-    current = vars[name];
-  }
-  if (typeof current !== "string") return null;
-  const color = current.trim();
-  const match = OKHSL_RE.exec(color);
-  if (match) return okhslToHex(Number(match[1]), Number(match[2]) / 100, Number(match[3]) / 100);
-  return CSS_COLOR_RE.test(color) ? color : null;
-}
-
-// 复用本机 Pi 的独立 HTML 阅读器；仅读取静态模板，不加载扩展或执行 CLI。
-let previewAssets = null;
-// 预览 HTML 缓存：key = filePath:mtime:mode，会话文件追加写入后 mtime 变化自动失效
+// 预览和导出共用仓库中的阅读器资源。
+const PREVIEW_ASSETS_DIR = path.join(__dirname, "vendor", "pi-reader");
+const readPreviewAsset = (name) => fs.readFileSync(path.join(PREVIEW_ASSETS_DIR, name), "utf8");
+const previewAssets = {
+  template: readPreviewAsset("template.html"),
+  css: readPreviewAsset("template.css"),
+  js: readPreviewAsset("template.js"),
+  marked: readPreviewAsset("marked.min.js"),
+  markedCjkFriendly: readPreviewAsset("marked-cjk-friendly.min.js"),
+  highlight: readPreviewAsset("highlight.min.js"),
+  licenses: readPreviewAsset("LICENSES.txt"),
+};
 const previewCache = new Map();
-// Pi 升级后 export-html 资源会整体替换，用 mtime+size 指纹判断是否需要重读，避免服务常驻时一直用旧模板。
-const TEMPLATE_ASSET_FILES = ["dist/core/export-html/template.html", "dist/core/export-html/template.css", "dist/core/export-html/template.js", "dist/core/export-html/vendor/marked.min.js", "dist/core/export-html/vendor/highlight.min.js", "dist/modes/interactive/theme/dark.json"];
-function templateFingerprint(root) {
-  const parts = [];
-  for (const rel of TEMPLATE_ASSET_FILES) {
-    try {
-      const st = fs.statSync(path.join(root, rel));
-      parts.push(rel + ":" + st.mtimeMs + ":" + st.size);
-    } catch {
-      parts.push(rel + ":missing");
-    }
-  }
-  return parts.join("|");
-}
-function loadPreviewAssets() {
-  if (previewAssets && templateFingerprint(previewAssets.root) === previewAssets.fingerprint) return previewAssets;
-  const roots = [process.env.PI_PACKAGE_DIR];
-  for (const prefix of [path.resolve(path.dirname(process.execPath), ".."), "/opt/homebrew", "/usr/local", path.join(HOME, ".local")]) {
-    for (const scope of ["@earendil-works", "@mariozechner"]) roots.push(path.join(prefix, "lib/node_modules", scope, "pi-coding-agent"));
-  }
-  // 兼容通过 npm、pnpm 或用户目录安装的 Pi 可执行文件。
-  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
-    try {
-      let root = path.dirname(fs.realpathSync(path.join(dir, "pi")));
-      for (let n = 0; n < 4; n++, root = path.dirname(root)) roots.push(root);
-    } catch {}
-  }
-  for (const root of roots.filter(Boolean)) {
-    const dir = path.join(root, "dist/core/export-html");
-    if (!fs.existsSync(path.join(dir, "template.html"))) continue;
-    const theme = JSON.parse(fs.readFileSync(path.join(root, "dist/modes/interactive/theme/dark.json"), "utf8"));
-    const vars = theme.vars || {};
-    const color = (value, fallback) => resolveThemeColor(value, vars) || fallback;
-    const colors = Object.entries(theme.colors)
-      .map(([key, value]) => "--" + key + ":" + color(value, "#d4d4d4") + ";")
-      .join("\n");
-    const css = fs.readFileSync(path.join(dir, "template.css"), "utf8")
-      .replace("{{THEME_VARS}}", () => colors)
-      .replace("{{BODY_BG}}", () => color(theme.export?.pageBg, "#18181e"))
-      .replace("{{CONTAINER_BG}}", () => color(theme.export?.cardBg, "#1e1e24"))
-      .replace("{{INFO_BG}}", () => color(theme.export?.infoBg, "#3c3728"));
-    previewAssets = {
-      root, dir, fingerprint: templateFingerprint(root),
-      template: fs.readFileSync(path.join(dir, "template.html"), "utf8"), css,
-      js: fs.readFileSync(path.join(dir, "template.js"), "utf8"),
-      marked: fs.readFileSync(path.join(dir, "vendor/marked.min.js"), "utf8"),
-      highlight: fs.readFileSync(path.join(dir, "vendor/highlight.min.js"), "utf8"),
-    };
-    // 模板换了，已渲染的预览 HTML 也失效，否则仍会吐出旧模板生成的缓存。
-    previewCache.clear();
-    return previewAssets;
-  }
-  throw new HttpError(503, "未找到 Pi 的导出模板，请安装 Pi，或通过 PI_PACKAGE_DIR 指定安装目录。");
-}
 
 function sessionPreviewData(session, content) {
   const records = parseJsonLines(content);
@@ -860,7 +708,6 @@ function previewCacheKey(session, previewMode) {
 }
 
 function renderSessionPreview(session, content, previewMode, initialSearch = "", fullPreview = false) {
-  const assets = loadPreviewAssets();
   const safeSearch = previewMode && typeof initialSearch === "string" ? initialSearch.trim().slice(0, 500) : "";
   const showAll = previewMode && fullPreview;
   const cacheKey = previewCacheKey(session, previewMode) + ":full=" + (showAll ? 1 : 0) + ":q=" + safeSearch;
@@ -1169,13 +1016,16 @@ mark.agent-manager-search-hit { background: #ffdb66 !important; color: #1d2430 !
 .preview-limit-note button:disabled { opacity: .65; cursor: wait; }
 .download-json-btn { display: none !important; }
 ` : "");
-  const html = assets.template
+  const html = previewAssets.template
     .replace("<head>", () => '<head><meta http-equiv="Content-Security-Policy" content="' + policy + '">')
-    .replace("{{CSS}}", () => assets.css + scrollbarCss)
-    .replace("{{JS}}", () => assets.js + "\n" + downloadScript + previewSearchJs + previewMatchJs + previewTableJs)
+    .replace("{{LICENSES}}", () => previewAssets.licenses)
+    .replace("{{CSS}}", () => previewAssets.css + scrollbarCss)
+    .replace("{{JS}}", () => previewAssets.js)
+    .replace("{{AGENT_MANAGER_JS}}", () => downloadScript + previewSearchJs + previewMatchJs + previewTableJs)
     .replace("{{SESSION_DATA}}", () => payload)
-    .replace("{{MARKED_JS}}", () => assets.marked)
-    .replace("{{HIGHLIGHT_JS}}", () => assets.highlight) + banner;
+    .replace("{{MARKED_JS}}", () => previewAssets.marked)
+    .replace("{{MARKED_CJK_FRIENDLY_JS}}", () => previewAssets.markedCjkFriendly)
+    .replace("{{HIGHLIGHT_JS}}", () => previewAssets.highlight) + banner;
   if (html.length <= 2 * 1024 * 1024) {
     // 只缓存小结果，避免大 HTML 长期占用内存；超限时丢弃最老的一条
     if (previewCache.size >= 4) previewCache.delete(previewCache.keys().next().value);
@@ -2310,4 +2160,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, rescan, parseJsonLines, scanQoderProjects, scanClaudeProjects, scanCodexSessions, scanPiSessions, deleteSessions, restoreSessions, readTrashJournal, sessionPreviewData, renderSessionPreview, previewCacheKey, loadPreviewAssets, templateFingerprint, snippetFromContent, validateRequest, HTML, getState: () => state };
+module.exports = { server, rescan, parseJsonLines, scanQoderProjects, scanClaudeProjects, scanCodexSessions, scanPiSessions, deleteSessions, restoreSessions, readTrashJournal, sessionPreviewData, renderSessionPreview, previewCacheKey, snippetFromContent, validateRequest, HTML, getState: () => state };
